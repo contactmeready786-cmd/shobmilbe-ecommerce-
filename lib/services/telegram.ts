@@ -76,7 +76,7 @@ type PostOneOpts = {
   slot?: string;
 };
 async function postOne(settings: Settings, { slot }: PostOneOpts = {}) {
-  const p = await autopost.pickProduct(autopost.dhakaNow().weekday);
+  const p = await autopost.pickProduct(autopost.dhakaNow().weekday, { settings });
   if (!p) return { error: 'পোস্ট করার মতো পণ্য পাওয়া যায়নি (স্টকে আছে, ছবি আছে, দোকানে চালু — এমন পণ্য লাগবে)।' };
   const key = `${slot || `manual:${Date.now()}`}:tg`;
   try {

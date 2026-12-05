@@ -46,15 +46,27 @@ async function rootCategories() {
 
 /** a product the page can post, with how much it sold and (when picked) its main category's name */
 type PostProduct = Pick<ProductsRow, 'id' | 'name' | 'slug' | 'price' | 'old_price' | 'stock' | 'image_id' | 'category_id' | 'short_description' | 'description' | 'brand' | 'featured'>
-  & { sold: number; category?: string };
+  & { sold: number; category?: string; name_bn?: string | null };
 type PickRow = PostProduct & { last_posted: Date | null };
 const ELIGIBLE = `p.active AND p.parent_id IS NULL AND p.stock > 0 AND p.price > 0 AND p.image_id IS NOT NULL AND NOT coalesce(p.noindex,false)`;
 
-async function pickProduct(weekday: number, { exclude = [] }: { exclude?: unknown[] } = {}) {
-  const rows = await db.q<PickRow>(`SELECT p.id, p.name, p.slug, p.price, p.old_price, p.stock, p.image_id, p.category_id, p.short_description, p.description,
+// 🎯 What to post (owner, 2026-12-05): 41 posts in a week brought 1 visitor, while Google visitors kept opening the
+// same kind of things (TV remotes). So by default ("demand", Admin → Auto marketing → "Which products to post") a
+// product is picked by what people really want: its page views in the last 60 days, how many of its main category's
+// pages were viewed, sales, an offer, the profit margin (when the buying price is known) — with a little chance so
+// it never repeats itself — and never the same main category as the last two product posts (variety).
+// "rotate" = the old way: each weekday one main category, biggest first.
+type PickOpts = { exclude?: unknown[]; settings?: Settings | null };
+async function pickProduct(weekday: number, { exclude = [], settings = null }: PickOpts = {}) {
+  const demand = !settings || settings.autopost_pick !== 'rotate';
+  const rows = await db.q<PickRow & { views: number; margin: number }>(`SELECT p.id, p.name, p.name_bn, p.slug, p.price, p.old_price, p.stock, p.image_id, p.category_id, p.short_description, p.description,
       p.brand, coalesce(p.sold_count,0)::int AS sold, coalesce(p.featured,false) AS featured,
-      (SELECT max(sp.created_at) FROM social_posts sp WHERE sp.product_id=p.id AND sp.ok) AS last_posted
-    FROM products p WHERE ${ELIGIBLE}`);
+      (SELECT max(sp.created_at) FROM social_posts sp WHERE sp.product_id=p.id AND sp.ok) AS last_posted,
+      coalesce(v.n,0)::int AS views,
+      CASE WHEN coalesce(p.cost_price,0) > 0 AND p.price > p.cost_price THEN ((p.price - p.cost_price) * 100.0 / p.price)::float ELSE 0 END AS margin
+    FROM products p
+    LEFT JOIN (SELECT product_id, count(*) AS n FROM page_views WHERE product_id IS NOT NULL AND created_at > now() - interval '60 days' GROUP BY product_id) v ON v.product_id = p.id
+    WHERE ${ELIGIBLE}`);
   if (!rows.length) return null;
   const { rootOf } = await rootCategories();
   const cutoff = Date.now() - REPEAT_DAYS * 864e5;
@@ -65,20 +77,40 @@ async function pickProduct(weekday: number, { exclude = [] }: { exclude?: unknow
   if (!pool.length) pool = usable; // everything was posted lately: start the round again
   if (!pool.length) return null;
   // the weekday picks the main category (biggest categories first), so the page shows a different kind of thing each day
-  const groups = new Map<number, { name: string; items: PickRow[] }>();
-  for (const p of pool) {
+  const groups = new Map<number, { name: string; items: (typeof pool)[number][]; views: number }>();
+  for (const p of rows) { // category demand counts every product's views, posted or not
     const root = rootOf(p.category_id);
     const key = root ? root.id : 0;
-    if (!groups.has(key)) groups.set(key, { name: root ? root.name : '', items: [] });
-    groups.get(key)!.items.push(p);
+    if (!groups.has(key)) groups.set(key, { name: root ? root.name : '', items: [], views: 0 });
+    groups.get(key)!.views += p.views;
   }
-  const ordered = [...groups.values()].sort((a, b) => b.items.length - a.items.length);
-  const group = ordered[weekday % ordered.length];
-  // within the category: offers, best sellers and featured first, with some chance so it never feels repetitive
-  const score = (p: PickRow) => (Number(p.old_price) > p.price ? 3 : 0) + Math.min(p.sold, 20) / 4 + (p.featured ? 2 : 0) + (p.last_posted ? 0 : 1.5) + Math.random() * 4;
-  const best = group.items.map((p) => ({ p, s: score(p) })).sort((a, b) => b.s - a.s)[0].p;
-  best.category = group.name;
-  return best;
+  for (const p of pool) { const root = rootOf(p.category_id); groups.get(root ? root.id : 0)!.items.push(p); }
+  const filled = [...groups.entries()].filter(([, g]) => g.items.length);
+  if (!demand) {
+    const ordered = filled.map(([, g]) => g).sort((a, b) => b.items.length - a.items.length);
+    const group = ordered[weekday % ordered.length];
+    const score = (p: PickRow) => (Number(p.old_price) > p.price ? 3 : 0) + Math.min(p.sold, 20) / 4 + (p.featured ? 2 : 0) + (p.last_posted ? 0 : 1.5) + Math.random() * 4;
+    const best = group.items.map((p) => ({ p, s: score(p) })).sort((a, b) => b.s - a.s)[0].p;
+    best.category = group.name;
+    return best;
+  }
+  // the main categories of the last two product posts on the page are left out this time (if anything else is left)
+  const lastCats = (await db.q<{ category_id: number | null }>(`SELECT p.category_id FROM social_posts sp JOIN products p ON p.id = sp.product_id
+      WHERE sp.ok AND sp.kind = 'product' AND sp.channel <> 'claim' ORDER BY sp.created_at DESC LIMIT 2`).catch(() => []))
+    .map((r) => { const root = rootOf(r.category_id); return root ? root.id : 0; });
+  const allViews = filled.reduce((n, [, g]) => n + g.views, 0) || 1;
+  let candidates = filled.filter(([id]) => !lastCats.includes(id));
+  if (!candidates.length) candidates = filled;
+  const score = (p: (typeof pool)[number], catShare: number) => (Number(p.old_price) > p.price ? 2 : 0) + Math.min(p.sold, 20) / 2
+    + Math.min(p.views, 30) / 3 + catShare * 8 + Math.min(p.margin, 60) / 20 + (p.featured ? 1.5 : 0) + (p.last_posted ? 0 : 1) + Math.random() * 3;
+  let best: { p: (typeof pool)[number]; s: number; cat: string } | null = null;
+  for (const [, g] of candidates) {
+    const share = g.views / allViews;
+    for (const p of g.items) { const s = score(p, share); if (!best || s > best.s) best = { p, s, cat: g.name }; }
+  }
+  if (!best) return null;
+  best.p.category = best.cat;
+  return best.p;
 }
 
 // ---------------------------------------------------------------- the caption
@@ -94,9 +126,43 @@ function hashtags(p: { category?: string; brand: string }, settings: Settings) {
   const list = [tag(settings.store_name || 'সবমিলবে'), '#shobmilbe', p.category ? tag(p.category) : '', p.brand && !/^(made\s*in|china|chinese|generic|no\s*brand|unbranded|চায়না|চাইনিজ)/i.test(String(p.brand).trim()) ? tag(p.brand) : '', '#OnlineShopBD', '#CashOnDelivery'];
   return [...new Set(list.filter((t) => t.length > 2))].slice(0, 6).join(' ');
 }
+// 🪝 The first line: the problem the product solves, in the buyer's words (owner, 2026-12-05). The owner edits the list
+// on Admin → Auto marketing → "Opening lines": one per line, "word | word = the line"; the first line whose word is
+// in the product's name or category is used.
+const DEFAULT_HOOKS = [
+  'রিমোট কন্ট্রোল | tv remote | ac remote | টিভি রিমোট | এসি রিমোট = 📺 টিভি/এসির রিমোট নষ্ট বা হারিয়ে গেছে? পুরনো রিমোটের ছবি ইনবক্সে পাঠান — মিলিয়ে দেব।',
+  'arduino | esp32 | esp8266 | module | মডিউল = 💡 প্রজেক্ট বানাচ্ছেন? দরকারি মডিউল এক পিস থেকেই নিন।',
+  'sensor | সেন্সর = 🤖 প্রজেক্টে সেন্সর লাগবে? মার্কেটে না ঘুরে ঘরে বসেই নিন।',
+  'solder | flux | সোল্ডার = 🔧 সোল্ডারিংয়ের কাজ? দরকারি জিনিস এক জায়গায়।',
+  'poly | packaging | zipper | zip lock | প্যাকেজিং = 📦 অনলাইনে বিক্রি করেন? পার্সেলের প্যাকেজিং এখানেই, যত পিস দরকার।',
+  'trimmer | ট্রিমার = ✂️ সেলুনে না গিয়ে ঘরেই গ্রুমিং।',
+  'battery | charger | ব্যাটারি | চার্জার = 🔋 চার্জ নিয়ে আর চিন্তা নয়।',
+  'resistor | capacitor | led | diode | transistor | ic | রেজিস্টর | ক্যাপাসিটর = 🔌 একটা পার্টসের জন্য মার্কেটে যেতে হবে না — যত পিস দরকার, তত পিস।',
+].join('\n');
+function hooksOf(settings: Settings): { words: string[]; line: string }[] {
+  const raw = settings.autopost_hooks === undefined || settings.autopost_hooks === null ? DEFAULT_HOOKS : String(settings.autopost_hooks);
+  return raw.split('\n').map((l) => { const i = l.indexOf('='); if (i < 1) return null;
+    const words = l.slice(0, i).split('|').map((w) => w.trim().toLowerCase()).filter(Boolean); const line = l.slice(i + 1).trim();
+    return words.length && line ? { words, line } : null; }).filter((x): x is { words: string[]; line: string } => !!x).slice(0, 40);
+}
+function hook(p: { name: string; name_bn?: string | null; category?: string }, settings: Settings): string {
+  const hay = ` ${[p.name, p.name_bn || '', p.category || ''].join(' ').toLowerCase()} `;
+  for (const h of hooksOf(settings)) {
+    // a short Latin word ("ic", "led") must be a whole word; Bangla words and longer words may be part of one
+    if (h.words.some((w) => (/^[a-z0-9 ]{1,3}$/.test(w) ? new RegExp(`[^a-z0-9]${w}[^a-z0-9]`).test(hay) : hay.includes(w)))) return h.line;
+  }
+  return '';
+}
+/** Facebook shows link posts to the fewest people, so by default the order link goes in the first comment */
+function linkInComment(settings: Settings) { return settings.autopost_link_comment !== '0'; }
+function productLinkFor(p: { slug: string }, settings: Settings, channel: string) {
+  return `${siteBase(settings)}/p/${encodeURIComponent(p.slug)}?utm_source=${channel}&utm_medium=social&utm_campaign=autopost`;
+}
 function caption(p: PostProduct, settings: Settings, channel = 'facebook') {
   const name = $seo.cleanName(p.name); // "Product details of …" copied from other shops never shows
-  const open = OPENERS[(p.id + new Date().getDate()) % OPENERS.length]({ name });
+  const bnName = String(p.name_bn || '').trim();
+  const open = OPENERS[(p.id + new Date().getDate()) % OPENERS.length]({ name: bnName && bnName !== name ? `${bnName}\n(${name})` : name });
+  const hookLine = hook(p, settings);
   // copied descriptions often just repeat the product name ("<name> <name> …"): take those repeats out
   const flat = (t: string) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   let about = md.plain(p.short_description || p.description || '', 400).replace(/\s+/g, ' ').trim();
@@ -116,16 +182,19 @@ function caption(p: PostProduct, settings: Settings, channel = 'facebook') {
   const stockNote = p.stock <= 5 ? `⚠️ স্টক সীমিত — মাত্র ${bn(p.stock)}টা আছে` : '';
   const dhaka = Number(settings.delivery_dhaka) || 60;
   const outside = Number(settings.delivery_outside) || 110;
-  const link = `${siteBase(settings)}/p/${encodeURIComponent(p.slug)}?utm_source=${channel}&utm_medium=social&utm_campaign=autopost`;
+  const link = productLinkFor(p, settings, channel);
   const phone = settings.whatsapp || settings.phone || '';
+  const inComment = channel === 'facebook' && linkInComment(settings);
   const lines = [
+    hookLine || null, hookLine ? '' : null,
     open, '',
     aboutCut, aboutCut ? '' : null,
     offer, stockNote || null,
     `🚚 সারা বাংলাদেশে হোম ডেলিভারি — ঢাকায় ${money(dhaka)}, ঢাকার বাইরে ${money(outside)}`,
     '✅ ক্যাশ অন ডেলিভারি — পণ্য হাতে পেয়ে টাকা',
     '',
-    channel === 'instagram' ? `🛍️ অর্ডার করতে প্রোফাইলের লিংকে যান: ${siteBase(settings).replace(/^https?:\/\//, '')}` : `🛍️ এখনই অর্ডার করুন: ${link}`,
+    channel === 'instagram' ? `🛍️ অর্ডার করতে প্রোফাইলের লিংকে যান: ${siteBase(settings).replace(/^https?:\/\//, '')}`
+      : inComment ? '🛍️ অর্ডারের লিংক প্রথম কমেন্টে 👇' : `🛍️ এখনই অর্ডার করুন: ${link}`,
     phone ? `📞 WhatsApp/ফোন: ${phone}` : null,
     '',
     hashtags(p, settings),
@@ -214,7 +283,24 @@ async function postFacebook(p: PostProduct, settings: Settings) {
     method: 'POST', token: settings.autopost_page_token,
     params: { url: await imageUrl(p, settings), caption: caption(p, settings, 'facebook'), published: 'true' },
   });
-  return r.post_id || r.id;
+  const id = r.post_id || r.id;
+  if (id && linkInComment(settings)) await linkComment(String(id), p, settings);
+  return id;
+}
+// the order link as the page's own first comment; if Facebook refuses the comment, the link is added to the post
+// itself instead, so a post is never left without a way to order
+async function linkComment(postId: string, p: { slug: string; name: string }, settings: Settings) {
+  const link = productLinkFor(p, settings, 'facebook');
+  try {
+    await graph(`${postId}/comments`, { method: 'POST', token: settings.autopost_page_token, params: { message: `🛍️ অর্ডার করুন: ${link}\n🚚 সারা দেশে হোম ডেলিভারি · ক্যাশ অন ডেলিভারি` } });
+  } catch (caught) { const e = caught as Caught;
+    await db.logIntegration('facebook-autopost', 'link-comment', false, e.message, p.name);
+    try {
+      const cur = await graph<{ message?: string }>(postId, { token: settings.autopost_page_token, params: { fields: 'message' } });
+      const msg = String(cur.message || '').replace('🛍️ অর্ডারের লিংক প্রথম কমেন্টে 👇', `🛍️ এখনই অর্ডার করুন: ${link}`);
+      await graph(postId, { method: 'POST', token: settings.autopost_page_token, params: { message: msg.includes(link) ? msg : `${msg}\n\n🛍️ ${link}` } });
+    } catch (_) { /* logged above */ }
+  }
 }
 
 async function postInstagram(p: PostProduct, settings: Settings) {
@@ -409,7 +495,7 @@ async function postOne(settings: Settings, { slot, productId }: PostOneOpts = {}
   const now = dhakaNow();
   const p: PostProduct | null = productId
     ? await db.one<ProductsRow & { sold: number }>(`SELECT p.*, coalesce(p.sold_count,0)::int AS sold FROM products p WHERE p.id=$1 AND ${ELIGIBLE}`, [productId])
-    : await pickProduct(now.weekday);
+    : await pickProduct(now.weekday, { settings });
   if (!p) return { error: 'পোস্ট করার মতো পণ্য পাওয়া যায়নি (স্টকে আছে, ছবি আছে, দোকানে চালু — এমন পণ্য লাগবে)।' };
   if (!p.category && p.category_id) { const { rootOf } = await rootCategories(); const r = rootOf(p.category_id); p.category = r ? r.name : ''; }
   const out: PostResult = { product: p };
@@ -451,4 +537,4 @@ async function recent(limit = 30) {
     WHERE sp.channel <> 'claim' ORDER BY sp.created_at DESC LIMIT $1`, [limit]).catch(() => []);
 }
 
-export { tick, postOne, connect, caption, pickProduct, recent, hoursOf, dhakaNow, imageUrl, postEngagement, buildEngagement, nextKind, engagementSlot, graph, siteBase, ELIGIBLE };
+export { tick, postOne, connect, caption, hook, hooksOf, DEFAULT_HOOKS, pickProduct, recent, hoursOf, dhakaNow, imageUrl, postEngagement, buildEngagement, nextKind, engagementSlot, graph, siteBase, ELIGIBLE };

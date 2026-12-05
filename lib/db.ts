@@ -2028,7 +2028,7 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   acct_gmail: '', acct_gmail_password: '',
   // 🌍 দেশ ব্লক (Admin → ভিজিটর অ্যানালিটিক্স → 🌍 দেশ ব্লক): off until the owner ticks countries and switches it on
   geo_lock_on: '0', geo_allow: 'BD', geo_tz_check: '1', geo_vpn_home: '0',
-  autopost_engage: '1',
+  autopost_engage: '1', autopost_pick: 'demand', autopost_link_comment: '1',
   notify_order_email: '1', notify_order_wa: '1', notify_security: '1', notify_owner_login: '1',
   // English version (Admin → স্টোর ডিজাইন → ভাষা): switch near the cart, default language, machine translation
   i18n_on: '0', i18n_default: 'bn', i18n_auto: '1', i18n_google_key: '', i18n_rev: '1', admin_i18n_on: '1',

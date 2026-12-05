@@ -164,7 +164,7 @@ async function record(slot: string, ch: Channel, productId: number | null, ok: b
 async function productFor(settings: Settings, ch: Channel): Promise<P | null> {
   const recentIds = (await db.q<{ product_id: number }>(`SELECT DISTINCT product_id FROM social_posts WHERE ok AND channel=$1 AND product_id IS NOT NULL AND created_at > now() - interval '${REPEAT_DAYS} days'`, [ch]).catch(() => [])).map((r) => r.product_id);
   const day = autopost.dhakaNow().weekday;
-  return autopost.pickProduct(day, { exclude: recentIds });
+  return autopost.pickProduct(day, { exclude: recentIds, settings });
 }
 
 export type ChannelResult = { ok?: boolean; id?: string; error?: string; product?: P | null; url?: string };
