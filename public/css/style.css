@@ -1040,6 +1040,7 @@ body.protect .card-pic img, body.protect .g-main img, body.protect .g-thumb img,
 .f-price input { width: 100%; max-width: 140px; font: inherit; padding: 7px 10px; border: 2px solid var(--line); border-radius: 8px; }
 .f-brand-list { display: flex; flex-wrap: wrap; gap: 4px 14px; max-height: 180px; overflow: auto; }
 .f-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.no-results-ask{margin:12px 0;padding:12px 14px;border:1px solid var(--line,#e3e8ef);border-radius:10px;background:#f4fbf6;display:flex;flex-wrap:wrap;gap:8px;align-items:center}.no-results-ask p{margin:0;flex:1 1 260px}
 .no-results-more { margin-top: 18px; }
 @media (min-width: 900px) { .filter-form { grid-template-columns: auto 1fr auto; align-items: start; } .f-actions { grid-column: 1 / -1; } }
 
