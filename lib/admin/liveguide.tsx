@@ -115,7 +115,7 @@ async function tips() {
     const days = Math.round((Date.UTC(y, m - 1, d) - t.ts) / DAY);
     if (days >= 0 && days <= 30) soon.push({ days, name, what, date: `${bn(d)} ${BN_MONTHS[m - 1]}` });
   }
-  soon.sort((a, b) => a.days - b.days).slice(0, 2).forEach((o) => list.push({ ic: '🎉', lv: 'event', t: `${o.name} — ${o.days === 0 ? 'আজ' : `আর ${bn(o.days)} দিন`} (${o.date})`, d: o.what, link: '/admin/marketing/flash' }));
+  soon.sort((a, b) => a.days - b.days).slice(0, 2).forEach((o) => list.push({ ic: '🎉', lv: 'event', t: `${o.name} — ${o.days === 0 ? 'আজ' : `${bn(o.days)} দিন বাকি`} (${o.date})`, d: o.what, link: '/admin/marketing/flash' }));
   // 4. the season
   const [sic, st, sd] = seasonTip(t.m);
   list.push({ ic: sic, lv: 'season', t: `${st} (${BN_MONTHS[t.m - 1]})`, d: sd, link: '/admin/research' });

@@ -95,7 +95,7 @@ function trOnce(src: string): string {
   let hits = 0;
   while (i < s.length) {
     const prev = i ? s[i - 1] : '';
-    const start = !(isLetter(prev) || (isAscii(prev) && isAscii(s[i])));
+    const start = !(isLetter(prev) || (isAscii(prev) && isAscii(s[i])) || (/[০-৯0-9]/.test(prev) && /[০-৯0-9]/.test(s[i]))); // never inside a number (১১ দিন ≠ ১ + "১ দিন")
     let found: string | null = null;
     if (start) {
       for (const k of buckets[s.substr(i, 2)] || []) {
