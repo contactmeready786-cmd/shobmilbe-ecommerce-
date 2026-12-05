@@ -735,14 +735,6 @@ export type LandingPagesRow = {
   updated_at: Date;
 };
 
-/** A row of listing_posts. */
-export type ListingPostsRow = {
-  platform: string;
-  product_id: number;
-  posted_at: Date;
-  times: number;
-};
-
 /** A row of live_clicks. */
 export type LiveClicksRow = {
   day: string;
@@ -1902,7 +1894,6 @@ export type Tables = {
   kit_items: KitItemsRow;
   kits: KitsRow;
   landing_pages: LandingPagesRow;
-  listing_posts: ListingPostsRow;
   live_clicks: LiveClicksRow;
   login_history: LoginHistoryRow;
   login_lock_codes: LoginLockCodesRow;

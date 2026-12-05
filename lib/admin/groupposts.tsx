@@ -1,6 +1,5 @@
 // Admin → Marketing → Social auto post → 📣 Group posts and 🏷️ Marketplace helper (owner, 2026-11-21: "visitors
 // stopped coming; groups block my links; Facebook can't post on Marketplace for me — make it as easy as possible").
-// 2026-11-29: the Marketplace helper has tabs for Bikroy and BDStall too (?on=bikroy / ?on=bdstall).
 // The posts and listings are made by lib/services/groupposts.ts; here the owner copies them, downloads the pictures
 // and ticks what was posted. The post texts sit in read-only text boxes, so they stay Bangla in the English admin
 // (lib/next/admin-en.ts never changes a <textarea>) and the Copy button takes them whole.
@@ -98,7 +97,6 @@ async function marketPage(ctx: AdminCtx) {
   const body = <>
     <div className="title-row"><h1>🏷️ Marketplace helper</h1><div className="row-actions"><a className="btn btn-ghost btn-sm" href={attrValue(here)}>🔄 Refresh</a></div></div>
     {ui.flash(ctx.flash)}
-    <nav className="tabs" aria-label="Where to post">{(Object.keys(G.PLATFORMS) as G.Platform[]).map((k) => <a key={k} className={`tab ${k === on ? 'on' : ''}`} href={attrValue(k === 'fb' ? MARKET : `${MARKET}?on=${k}`)}><Val v={G.PLATFORMS[k].name} /></a>)}</nav>
     <div className="kpis kpis-tight">
       {ui.kpi('Posted so far', String(listed), `Products you posted on ${P.name}`)}{' '}
       {P.renew ? ui.kpi('Renew now', String(due), `Older than ${G.RENEW_DAYS} days`, due ? 'kpi-blue' : '') : null}{' '}

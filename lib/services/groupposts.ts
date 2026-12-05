@@ -154,27 +154,19 @@ export type MarketItem = Pick<ProductsRow, 'id' | 'name' | 'slug' | 'price' | 'o
 
 /** Products worth listing today: listings due for renewal first, then good never-listed products (sell well, in
  *  stock, offers first). Copies of the same product ("…-2") are left out. */
-// 🏷️ Where a listing goes (owner, 2026-11-29: Bikroy and BDStall too). Facebook Marketplace listings are renewed
-// weekly; Bikroy's rule is "1 product = 1 ad" (a second ad for the same item is a penalised duplicate), so on the
-// classifieds sites a product is offered once and never "renewed". `limit` = how many to suggest at a time: Bikroy
-// gives a few free ads a month, BDStall only the first post.
-export type Platform = 'fb' | 'bikroy' | 'bdstall';
+// Where a listing goes: Facebook Marketplace only (owner, 2026-12-06 — the classifieds sites were dropped).
+export type Platform = 'fb';
 export const PLATFORMS: Record<Platform, { name: string; renew: boolean; limit: number; titleMax: number; how: string }> = {
   fb: { name: 'Facebook Marketplace', renew: true, limit: 10, titleMax: 95,
     how: 'On your phone: Facebook → Marketplace → Create listing. Copy the title and the description, download the pictures, set the price, post. Then tick "Listed". When someone messages, copy "Reply" and send it — it has the product link, so they come to the website.' },
-  bikroy: { name: 'Bikroy', renew: false, limit: 5, titleMax: 70,
-    how: 'Bikroy app → Post ad → Sell an item → choose the category and your area. Copy the title and description, add the pictures (real photos sell best), set the price, post. Then tick "Posted". One ad per product only — Bikroy penalises a second ad for the same item.' },
-  bdstall: { name: 'BDStall', renew: false, limit: 3, titleMax: 80,
-    how: 'bdstall.com → your stall → Add product. Copy the title and description, add the pictures and the price, save. Then tick "Posted". The first post is free; more posts need a BDStall package.' },
 };
-export function platformOf(v: unknown): Platform { return v === 'bikroy' || v === 'bdstall' ? v : 'fb'; }
+export function platformOf(_v: unknown): Platform { return 'fb'; }
 
 export async function picks(limit = 10, platform: Platform = 'fb'): Promise<{ items: MarketItem[]; listed: number; due: number }> {
   const P = PLATFORMS[platform];
   const rows = await db.q<Omit<MarketItem, 'images' | 'due'> & { featured: boolean }>(`SELECT p.id, p.name, p.slug, p.price, p.old_price, p.stock, p.image_id,
       p.short_description, p.description, coalesce(p.sold_count,0)::int AS sold, coalesce(p.featured,false) AS featured, m.posted_at, coalesce(m.times,0)::int AS times
-    FROM products p LEFT JOIN ${platform === 'fb' ? 'marketplace_posts m ON m.product_id=p.id' : 'listing_posts m ON m.product_id=p.id AND m.platform=$1'} WHERE ${ELIGIBLE}`,
-    platform === 'fb' ? [] : [platform]);
+    FROM products p LEFT JOIN marketplace_posts m ON m.product_id=p.id WHERE ${ELIGIBLE}`);
   const dupes = await copies().catch(() => new Map<string, string>());
   const now = Date.now();
   const all = rows.filter((p) => !dupes.has(p.slug)).map((p) => ({ ...p, due: P.renew && !!p.posted_at && now - new Date(p.posted_at).getTime() >= RENEW_DAYS * 864e5 }));
@@ -222,15 +214,11 @@ export function listingText(p: Pick<ProductsRow, 'name' | 'price' | 'old_price' 
 /** The reply to send when someone messages about the listing: the product link (tracked as Marketplace). */
 export function replyText(p: Pick<ProductsRow, 'slug'>, settings: Settings, platform: Platform = 'fb'): string {
   const base = siteBase(settings);
-  const src = platform === 'fb' ? 'marketplace' : platform;
-  return `জি, আছে। 😊 অর্ডার করতে আর আমাদের আরও পণ্য দেখতে এখানে যান: ${base}/p/${encodeURIComponent(p.slug)}?utm_source=${src}&utm_medium=${platform === 'fb' ? 'social' : 'classifieds'}&utm_campaign=${src}\n\nক্যাশ অন ডেলিভারি, সারা দেশে হোম ডেলিভারি।`;
+  const src = 'marketplace';
+  return `জি, আছে। 😊 অর্ডার করতে আর আমাদের আরও পণ্য দেখতে এখানে যান: ${base}/p/${encodeURIComponent(p.slug)}?utm_source=${src}&utm_medium=social&utm_campaign=${src}\n\nক্যাশ অন ডেলিভারি, সারা দেশে হোম ডেলিভারি।`;
 }
 
 /** the owner listed (or renewed) a product on Marketplace */
 export async function markListed(productId: number, platform: Platform = 'fb'): Promise<void> {
-  if (platform !== 'fb') {
-    await db.q(`INSERT INTO listing_posts(platform, product_id) VALUES($1,$2) ON CONFLICT (platform, product_id) DO UPDATE SET posted_at=now(), times=listing_posts.times+1`, [platform, productId]);
-    return;
-  }
   await db.q(`INSERT INTO marketplace_posts(product_id) VALUES($1) ON CONFLICT (product_id) DO UPDATE SET posted_at=now(), times=marketplace_posts.times+1`, [productId]);
 }

@@ -273,7 +273,10 @@ async function nextIds(n: number): Promise<number[]> {
       AND length(coalesce(p.description, '')) >= 80
       AND NOT EXISTS (SELECT 1 FROM own_words w WHERE w.product_id = p.id)
       AND NOT EXISTS (SELECT 1 FROM desc_fix f WHERE f.product_id = p.id AND f.status = 'applied')
-    ORDER BY ${catalog.COPIED_OUT_SQL} ASC, coalesce(p.sold_count, 0) DESC, coalesce(p.wish_count, 0) DESC, p.id LIMIT $1`, [n]);
+    ORDER BY ${catalog.COPIED_OUT_SQL} ASC,
+      -- the pages people really open first (owner, 2026-12-06): page views in the last 60 days
+      (SELECT count(*) FROM page_views v WHERE v.product_id = p.id AND v.created_at > now() - interval '60 days') DESC,
+      coalesce(p.sold_count, 0) DESC, coalesce(p.wish_count, 0) DESC, p.id LIMIT $1`, [n]);
   return rows.map((r) => r.id);
 }
 

@@ -1504,13 +1504,9 @@ INSERT INTO categories(name, slug, icon, sort, active, parent_id)
   ) AS v(slug, name, icon, parent, sort) JOIN categories p ON p.slug = v.parent
   ON CONFLICT (slug) DO NOTHING;
 `,
-  // 🏷️ Bikroy / BDStall listings (owner, 2026-11-29): which products went on which classifieds site, and when — the
-  // Marketplace helper's tabs (lib/services/groupposts.ts). Facebook Marketplace keeps its own marketplace_posts.
+  // (2026-12-06: classifieds listings removed — kept as a step so the numbering stays the same)
   `
-CREATE TABLE IF NOT EXISTS listing_posts (
-  platform text NOT NULL, product_id int NOT NULL, posted_at timestamptz NOT NULL DEFAULT now(), times int NOT NULL DEFAULT 1,
-  PRIMARY KEY (platform, product_id)
-);
+SELECT 1;
 `,
   // 💰 (owner, 2026-12-04) sales saved with no buying price get the product's buying price where it has one now, so
   // their whole price no longer counts as profit (catalog.fillMissingSaleCost does the same from now on). Only lines
@@ -1594,6 +1590,11 @@ SELECT 1; -- source tidy 2026-12-05
   // 🔒 (owner, 2026-12-05) one-time tidy, part 2 — already done on the live database; kept so the numbering stays the same
   `
 SELECT 1; -- source tidy part 2
+`,
+  // 🗑️ (owner, 2026-12-06) the classifieds-site tabs of the Marketplace helper are gone (those sites turned paid and
+  //      rejected ads), so their table goes too — no trace left
+  `
+DROP TABLE IF EXISTS listing_posts;
 `,
 ];
 
