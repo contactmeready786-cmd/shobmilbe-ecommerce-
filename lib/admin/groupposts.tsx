@@ -89,7 +89,7 @@ async function marketHandle(ctx: AdminCtx) {
 
 async function marketPage(ctx: AdminCtx) {
   const s = ctx.settings;
-  // 🏷️ one helper, three places (owner, 2026-11-29): Facebook Marketplace, Bikroy, BDStall — tabs across the top
+  // 🏷️ Facebook Marketplace listings (owner, 2026-12-06: only Facebook Marketplace)
   const on = G.platformOf(ctx.query.get('on'));
   const P = G.PLATFORMS[on];
   const here = on === 'fb' ? MARKET : `${MARKET}?on=${on}`;
