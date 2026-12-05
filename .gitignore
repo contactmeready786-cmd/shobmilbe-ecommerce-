@@ -1,0 +1,16 @@
+node_modules
+.env
+.DS_Store
+backups/
+*.smbk
+*.json.gz
+.next
+next-env.d.ts
+*.tsbuildinfo
+.localdev/
+lib/views/__old_*.ts
+# made from client/ by `npm run build:client` (the browser code is TypeScript)
+/public/js/**/*.js
+/public/sw.js
+/public/admin-sw.js
+/public/js/version.json

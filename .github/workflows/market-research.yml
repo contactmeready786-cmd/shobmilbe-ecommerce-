@@ -1,0 +1,23 @@
+# Market research runs round the clock: every hour this wakes the shop up so it reads
+# the next few competitor shops (Admin → মার্কেট রিসার্চ). It sends no secrets and changes nothing else.
+name: market-research
+# (2026-11-13) No timer any more: the shop wakes its own jobs on the VPS every 5 minutes (lib/scheduler.ts), and the
+# repository is private now, where every run costs GitHub minutes. Kept only to be started by hand as a spare.
+on:
+  workflow_dispatch: {}
+jobs:
+  tick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Read competitor shops
+        env:
+          SITE: ${{ vars.SITE_URL || 'https://shobmilbe.com' }}
+        run: |
+          for i in 1 2 3 4 5 6 7 8 9 10 11; do
+            curl -s -m 30 "$SITE/api/research/tick" || true
+            echo
+            # 🤖 AI স্টাফ: the daily report at the owner's hour, and one product page written again (when switched on)
+            if [ $((i % 3)) = 1 ]; then curl -s -m 65 "$SITE/api/aistaff/tick" || true; echo; fi
+            sleep 58
+          done

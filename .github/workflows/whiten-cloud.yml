@@ -1,0 +1,107 @@
+# ☁️ ব্যাকগ্রাউন্ড সাদা — অনলাইনে (owner, 2026-10-24): the pictures the owner sends from Admin → ব্যাকগ্রাউন্ড সাদা are
+# made white here, on GitHub's computers (free for this public repository) — never on the owner's laptop or phone.
+# Every few minutes: a quick look at GET /api/whiten-jobs; when pictures wait, tools/whiten/cloud.ts makes them and
+# commits each one to the `whiten-results` branch as soon as it is ready (the shop reads them from there), then keeps
+# watching for more a few minutes.
+# The results branch is its own clone (never a worktree of the sparse checkout: files outside the sparse set can't be
+# added there — that stopped the first run, 2026-10-24).
+name: whiten-cloud
+on:
+  schedule:
+    # every 3 hours only as a spare (private repository: each run costs GitHub minutes) — the shop starts this run
+    # itself the moment pictures are sent (the owner's GitHub key, lib/services/ghfile.ts dispatch)
+    - cron: '41 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      selfcheck:
+        description: 'Self-check only: make a sample picture white (AI, text reading, clean-up) without touching the shop'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: whiten-cloud
+  cancel-in-progress: false
+jobs:
+  whiten:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      SHOP: https://shobmilbe.com
+    steps:
+      - name: Anything waiting?
+        id: look
+        run: |
+          code=$(curl -sS -o jobs.json -w '%{http_code}' -A shobmilbe-whiten-cloud "$SHOP/api/whiten-jobs" || echo 000)
+          n=$(jq '((.jobs // []) | length) + ((.emb // []) | length)' jobs.json 2>/dev/null || echo 0)
+          if [ "$code" != 200 ]; then echo "::warning::the shop's list answered $code: $(head -c 120 jobs.json 2>/dev/null)"; n=0; fi
+          if [ "${{ inputs.selfcheck }}" = "true" ]; then n=selfcheck; fi
+          echo "waiting: $n"; echo "n=$n" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        if: steps.look.outputs.n != '0'
+        with:
+          sparse-checkout: |
+            tools/whiten
+            public/vendor/birefnet
+            public/vendor/dinov2
+      - name: Extra memory (swap) so a big picture never stops the run
+        if: steps.look.outputs.n != '0'
+        run: |
+          sudo swapoff -a 2>/dev/null || true
+          sudo fallocate -l 8G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 >/dev/null && sudo swapon /swapfile2
+          free -m
+      - uses: actions/setup-node@v7
+        if: steps.look.outputs.n != '0'
+        with: { node-version: '22', cache: npm, cache-dependency-path: tools/whiten/package-lock.json }
+      # the free text-reading models (PaddleOCR PP-OCRv4, Apache-2.0) the first version used, taken from the RapidOCR
+      # 1.4.4 package on PyPI (only its .onnx files are used) and kept between runs
+      - uses: actions/cache@v4
+        if: steps.look.outputs.n != '0'
+        with: { path: /tmp/ocr-models, key: rapidocr-1.4.4-models }
+      - name: Text-reading models
+        if: steps.look.outputs.n != '0'
+        run: |
+          set -eu
+          if [ ! -f /tmp/ocr-models/ch_PP-OCRv4_rec_infer.onnx ]; then
+            url=$(curl -fsS https://pypi.org/pypi/rapidocr_onnxruntime/1.4.4/json | jq -r '.urls[] | select(.packagetype=="bdist_wheel") | .url' | head -1)
+            curl -fsSL "$url" -o /tmp/rapidocr.whl
+            mkdir -p /tmp/ocr-models && unzip -q -j -o /tmp/rapidocr.whl 'rapidocr_onnxruntime/models/*.onnx' -d /tmp/ocr-models
+          fi
+          ls -la /tmp/ocr-models
+      - name: Make the pictures white
+        if: steps.look.outputs.n != '0'
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RAPIDOCR_MODELS: /tmp/ocr-models
+          ONNXRUNTIME_NODE_INSTALL: skip   # CPU only: no GPU files to download
+        run: |
+          set -eu
+          npm ci --prefix tools/whiten --no-audit --no-fund
+          (cd tools/whiten && npx tsc -p . && npx tsx test.ts)
+          if [ "${{ steps.look.outputs.n }}" = "selfcheck" ]; then
+            # a board with a model number and a shop phone number on a beige table: the result must be a white picture
+            mkdir -p /tmp/sample /tmp/sample-out
+            (cd tools/whiten && node -e "require('sharp')(Buffer.from('<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"1000\"><rect width=\"1200\" height=\"1000\" fill=\"#c9b79a\"/><g transform=\"rotate(-5 600 500)\"><rect x=\"340\" y=\"330\" width=\"520\" height=\"330\" fill=\"#146e3c\"/><rect x=\"380\" y=\"390\" width=\"160\" height=\"140\" fill=\"#191919\"/><text x=\"590\" y=\"420\" font-size=\"34\" font-family=\"sans-serif\" font-weight=\"bold\" fill=\"#eee\">HC-05 v2</text></g><text x=\"40\" y=\"960\" font-size=\"34\" font-family=\"sans-serif\" font-weight=\"bold\" fill=\"#282828\">01648475572</text></svg>')).jpeg().toFile('/tmp/sample/board.jpg')")
+            tools/whiten/node_modules/.bin/tsx tools/whiten/cloud.ts --out /tmp/sample-out --try /tmp/sample
+            test -s /tmp/sample-out/board.jpg && test -s /tmp/sample-out/board-b.jpg
+            echo "self-check passed"
+            exit 0
+          fi
+          URL="https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          if git ls-remote --exit-code "$URL" whiten-results >/dev/null; then
+            git clone -q --depth 1 --branch whiten-results "$URL" /tmp/res
+          else
+            git init -q -b whiten-results /tmp/res && git -C /tmp/res remote add origin "$URL" && mkdir -p /tmp/res/results
+            echo '# Pictures made white by .github/workflows/whiten-cloud.yml — read by the shop (lib/models/whitencloud.ts)' > /tmp/res/README.md
+            echo '{}' > /tmp/res/results/index.json
+          fi
+          git -C /tmp/res config user.name whiten-cloud && git -C /tmp/res config user.email actions@github.com
+          tools/whiten/node_modules/.bin/tsx tools/whiten/cloud.ts --shop "$SHOP" --out /tmp/res --minutes 12 --hard 46 --more-flag /tmp/whiten-more
+      - name: More pictures waiting? Start a fresh run
+        if: always() && steps.look.outputs.n != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f /tmp/whiten-more ]; then gh workflow run whiten-cloud.yml -R "${{ github.repository }}" --ref main && echo "a fresh run was started for the rest"; fi

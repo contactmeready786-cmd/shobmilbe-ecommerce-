@@ -1,0 +1,146 @@
+// Admin: security status page (owner only) — what protects the site, what still needs a step, and recent blocked attempts.
+import { Val, attrValue, styleOf, jsxList } from '../react/html';
+import * as crypto from 'node:crypto';
+import { fmtDate } from '../util';
+import * as db from '../db';
+import * as ui from './ui';
+import * as security from '../security';
+import * as lock from '../models/loginlock';
+import * as $services_geolock from '../services/geolock';
+import * as $recovery from './recovery';
+import * as $services_imagekit from '../services/imagekit';
+import * as $pg from '../pg';
+import * as $services_notify from '../services/notify';
+import * as delcode from '../services/delcode';
+import { serverChecks } from '../services/serverguard';
+import type { AdminCtx } from '../types';
+import type { ActivityLogRow, SettingsRow, StaffRow } from '../data/rows';
+
+function row(ok: boolean | null, title?: unknown, desc?: unknown) {
+  return <li className={`sec-row ${ok === true ? 'ok' : ok === false ? 'todo' : 'info'}`}><span className="sec-ic" aria-hidden="true">{(ok === true ? "✅" : (ok === false ? "⚠️" : "ℹ️"))}</span>{' '}<span><b><Val v={title} /></b><br /><span className="small muted"><Val v={desc} /></span></span></li>;
+}
+
+// what each saved secret is, and where the owner types it again
+const SECRET_NAMES: Record<string, [string, string]> = {
+  gmail_app_password: ['Gmail-এর Google কোড (ইমেইল নোটিফিকেশন)', '/admin/notify'],
+  acct_gmail_password: ['কাস্টমারের কোড পাঠানোর Gmail-এর Google কোড', '/admin/customer-accounts'],
+  reset_mail_token: ['পাসওয়ার্ড রিসেট মেইলের পুরোনো টোকেন', ''],
+  fb_capi_token: ['Facebook Conversions API টোকেন', '/admin/marketing/tracking'],
+  tiktok_events_token: ['TikTok Events টোকেন', '/admin/marketing/tracking'],
+  bkash_app_secret: ['বিকাশ App Secret', '/admin/integrations/payments'], bkash_app_key: ['বিকাশ App Key', '/admin/integrations/payments'], bkash_password: ['বিকাশ পাসওয়ার্ড', '/admin/integrations/payments'],
+  ssl_store_password: ['SSLCommerz Store Password', '/admin/integrations/payments'],
+  steadfast_secret_key: ['Steadfast Secret Key', '/admin/integrations/courier'], steadfast_api_key: ['Steadfast API Key', '/admin/integrations/courier'], steadfast_webhook_token: ['Steadfast Webhook টোকেন', '/admin/integrations/courier'],
+  pathao_client_secret: ['Pathao Client Secret', '/admin/integrations/courier'], pathao_password: ['Pathao পাসওয়ার্ড', '/admin/integrations/courier'], pathao_token: ['Pathao টোকেন (নিজে থেকে আবার নেয়)', ''], pathao_webhook_secret: ['Pathao Webhook Secret', '/admin/integrations/courier'],
+  redx_token: ['RedX টোকেন', '/admin/integrations/courier'],
+  push_vapid_private: ['ফোন নোটিফিকেশনের পুরোনো চাবি', ''], i18n_google_key: ['Google অনুবাদ API কী', '/admin/design/language'],
+  sms_api_key: ['SMS API কী', '/admin/marketing/sms'], cf_api_token: ['Cloudflare টোকেন', '/admin/integrations/dns'], autocall_api_key: ['অটো কল API কী', '/admin/autocall'], fraudbd_api_key: ['FraudBD API কী', '/admin/fraud'],
+  admin_password: ['পুরোনো অ্যাডমিন পাসওয়ার্ড (এখন আর লাগে না)', ''],
+};
+
+async function forgetLocked(ctx: AdminCtx) {
+  const b = await ctx.body();
+  const k = String(b.key || '');
+  // only a value that really can't be read any more may be removed here
+  const row = await db.one<Pick<SettingsRow, 'value'>>('SELECT value FROM settings WHERE key=$1', [k]);
+  if (!row || !security.isEncrypted(row.value) || security.decrypt(row.value)) return ctx.fail('/admin/security', 'এটা মুছা যাবে না।');
+  await db.q('DELETE FROM settings WHERE key=$1', [k]);
+  await ctx.reloadSettings();
+  await ctx.log('settings', 'settings', null, `পড়া-যায়-না এমন পুরোনো গোপন তথ্য মুছে দেওয়া হলো: ${k}`);
+  return ctx.back('/admin/security', 'deleted');
+}
+
+// ---------------------------------------------------------------- 🔐 অ্যাডমিন কোন দেশ থেকে খুলবে
+const ADMIN_COUNTRY_PATH = '/admin/security/admin-country';
+function adminCountryPanel(ctx: AdminCtx) {
+  const G = $services_geolock;
+  const s = ctx.settings;
+  const c = G.adminConfig(s);
+  const here = G.countryOf(ctx.req);
+  const name = (code: string) => G.countryName(code);
+  const picked = new Set(c.extra);
+  const list = Object.keys(G.COUNTRIES).filter((k) => k !== G.ADMIN_HOME)
+    .map((k) => ({ k, bn: name(k), en: G.countryName(k, 'en'), on: picked.has(k) }))
+    .sort((a, b) => (Number(b.on) - Number(a.on)) || a.en.localeCompare(b.en));
+  const status = c.envOff ? <>⚠️{' '}<b>বন্ধ আছে</b>{' '}— সার্ভারের সেটিংয়ে জরুরি চাবি{' '}<code>ADMIN_GEO_LOCK=off</code>{' '}বসানো। দেশে ফিরে Claude-কে বলে সেটা মুছিয়ে নিন।</>
+    : !c.on ? <>⚠️{' '}<b>বন্ধ আছে</b>{' '}— এখন সব দেশ থেকে অ্যাডমিন খোলা যায়।</>
+      : c.extraActive ? <>🔒 চালু — খোলা:{' '}{ui.flag('BD')}{' '}বাংলাদেশ +{' '}{jsxList(c.extra.map((k, i: number) => <>{i ? ', ' : ''}{ui.flag(k)}{' '}<Val v={name(k)} /></>))}{' '}(<b><Val v={c.untilText} /></b>{' '}তারিখের রাত ১২টা পর্যন্ত, তারপর নিজে থেকে শুধু বাংলাদেশ)</>
+        : <>🔒 চালু — শুধু{' '}{ui.flag('BD')}{' '}বাংলাদেশ থেকে অ্যাডমিন খোলা যায়।</>;
+  return <section className="set-sec" id="admin-country"><div className="set-head"><h2 className="set-title">🔐 অ্যাডমিন কোন দেশ থেকে খুলবে</h2></div><div className="panel set-card"><p>{status}</p><p className="small muted">অন্য দেশ থেকে কেউ অ্যাডমিন (বা অ্যাডমিন অ্যাপ) খুললে শুধু "পেজটি পাওয়া যায়নি" দেখবে — পাসওয়ার্ড জানলেও ঢুকতে পারবে না। আপনি এখন আছেন:{' '}<b>{(here ? <>{ui.flag(here)}{' '}<Val v={name(here)} /></> : "জানা যায়নি")}</b>।</p><form method="post" action={attrValue(ADMIN_COUNTRY_PATH)} className="form" data-ac-form=""><label className="switch-row">{' '}<span className="switch-text"><b>অ্যাডমিন দেশ তালা</b><small>চালু থাকলে শুধু বাংলাদেশ (আর নিচে বাছাই করা দেশ, শেষ তারিখ পর্যন্ত) থেকে অ্যাডমিন খুলবে।</small></span>{' '}<span className="switch"><input type="checkbox" name="on" defaultValue="1" defaultChecked={!!(s.admin_geo_on !== '0')} /><span className="switch-ui" aria-hidden="true"></span></span>{' '}<span className="switch-state" data-on="চালু" data-off="বন্ধ"></span></label><h3 className="h3">✈️ বিদেশ যাওয়ার আগে: যে দেশে যাচ্ছেন সেটা টিক দিন{' '}<span className="small muted" data-ac-count=""></span></h3><input type="search" placeholder="দেশ খুঁজুন… (যেমন UAE / Saudi / ভারত)" data-ac-search="" style={styleOf("width:100%;margin-bottom:6px")} aria-label="দেশ খুঁজুন" /><div style={styleOf("max-height:260px;overflow:auto;border:1px solid var(--line,#e3e8f0);border-radius:10px;padding:4px 10px")}>{jsxList(list.map((r) => <label className="check" data-ac-row="" data-k={(r.bn + ' ' + r.en + ' ' + r.k).toLowerCase()} style={styleOf("display:flex;gap:8px;align-items:center;padding:5px 0;border-bottom:1px solid var(--line,#eef1f6)")}>{' '}<input type="checkbox" name="c" defaultValue={attrValue(r.k)} defaultChecked={!!(r.on)} />{ui.flag(r.k)}<span style={styleOf("flex:1")}><b><Val v={r.bn} /></b>{' '}<span className="small muted"><Val v={r.en} /></span></span></label>))}</div>{ui.field('কোন তারিখ পর্যন্ত খোলা থাকবে (ফেরার দিন)', ui.input('until', c.untilText, { type: 'date' }), 'এই তারিখের রাত ১২টার পর বাছাই করা দেশগুলো নিজে থেকেই বন্ধ হয়ে যাবে, আবার শুধু বাংলাদেশ। (সর্বোচ্চ ১ বছর)')}{' '}<button className="btn">✅ সেভ করুন</button></form><div className="note-line"><p className="small muted">🆘 বিদেশে গিয়ে খুলতে ভুলে গেলে: সার্ভারের{' '}<code>/etc/shobmilbe.env</code>{' '}ফাইলে{' '}<code>ADMIN_GEO_LOCK=off</code>{' '}লিখে সাইট রিস্টার্ট করতে হবে (Claude করে দিতে পারে) → Deployments → Redeploy। দেশে ফিরে ভেরিয়েবলটা মুছে আবার Redeploy দিন।</p></div></div></section>;
+}
+
+async function saveAdminCountry(ctx: AdminCtx) {
+  const G = $services_geolock;
+  const b = await ctx.body();
+  const on = !!b.on;
+  const picked = [...new Set(([] as unknown[]).concat(b.c || []).map((x) => String(x).toUpperCase()).filter((x) => Object.hasOwn(G.COUNTRIES, x) && x !== G.ADMIN_HOME))];
+  let until = String(b.until || '').trim();
+  if (until && !/^\d{4}-\d{2}-\d{2}$/.test(until)) return ctx.fail('/admin/security', 'তারিখটা ঠিক নেই।');
+  if (picked.length && !until) return ctx.fail('/admin/security', 'বাছাই করা দেশ কোন তারিখ পর্যন্ত খোলা থাকবে, সেটা দিন।');
+  if (until) {
+    const t = Date.parse(`${until}T23:59:59+06:00`);
+    if (!Number.isFinite(t) || t < Date.now()) return ctx.fail('/admin/security', 'শেষ তারিখ আজ বা তার পরের কোনো দিন হতে হবে।');
+    if (t > Date.now() + 366 * 864e5) return ctx.fail('/admin/security', 'সর্বোচ্চ ১ বছর পর্যন্ত খোলা রাখা যায়।');
+  }
+  if (!picked.length) until = '';
+  // never lock yourself out while saving: the country you are in now must stay open
+  const here = G.countryOf(ctx.req);
+  if (on && here && here !== G.ADMIN_HOME && !picked.includes(here)) {
+    return ctx.fail('/admin/security', `আপনি এখন ${G.countryName(here)}-এ আছেন। এই দেশে টিক না দিলে সেভ করার সাথে সাথে আপনি নিজেই আটকে যাবেন — আগে এটায় টিক দিন।`);
+  }
+  await db.setMany({ admin_geo_on: on ? '1' : '0', admin_geo_extra: picked.join(','), admin_geo_until: until });
+  await ctx.reloadSettings();
+  await ctx.log('settings', 'security', null, `অ্যাডমিন দেশ তালা: ${on ? 'চালু' : 'বন্ধ'} — বাংলাদেশ${picked.length ? ' + ' + picked.join(', ') + ' (' + until + ' পর্যন্ত)' : ''}`);
+  return ctx.back('/admin/security', 'saved');
+}
+
+// 🔑 গোপন চাবির কপি (owner, 2026-10-17): ENCRYPTION_KEY lives only on the server. If it is ever lost, every saved
+// payment / courier / Gmail password becomes unreadable. The owner can see it here — but only with the 6-digit code
+// e-mailed to the shop's Gmail (the same guard as permanent deletes), and every look is logged and announced.
+async function showKey(ctx: AdminCtx) {
+  const b = await ctx.body();
+  const bad = await delcode.check(ctx, 'show_key', b.del_code);
+  if (bad) return ctx.fail('/admin/security#key-copy', bad);
+  const key = String(process.env.ENCRYPTION_KEY || '').trim();
+  await ctx.log('settings', 'security', null, 'গোপন চাবি (ENCRYPTION_KEY) দেখা হলো');
+  $services_notify.securityAlert(ctx.settings, 'গোপন চাবি দেখা হলো',
+    `কেউ Admin → নিরাপত্তা থেকে দোকানের গোপন চাবি (ENCRYPTION_KEY) দেখেছে।\nকে: ${ctx.user.name || ctx.user.username || ''}\nযেখান থেকে: ${ctx.ip || ''}`,
+    { extraEmail: delcode.CODE_EMAIL }).catch(() => {});
+  ctx.reply.header('Cache-Control', 'no-store');
+  const body = <><h1>🔑 দোকানের গোপন চাবি</h1><section className="panel">{(key ? <><p>এটা আপনার{' '}<b>ENCRYPTION_KEY</b>। কাগজে হুবহু লিখে (বা প্রিন্ট করে) বাসার নিরাপদ জায়গায় রাখুন। ফোনের গ্যালারি, WhatsApp বা কারো কাছে পাঠাবেন না।</p><p><code className="secret-box copy" style={styleOf("font-size:18px;word-break:break-all")}><Val v={key} /></code></p><div className="note-line"><p className="small muted">কখন লাগবে: সার্ভার থেকে চাবিটা কোনোভাবে মুছে গেলে বা নতুন সার্ভারে দোকান সরালে — তখন সার্ভারের{' '}<code>/etc/shobmilbe.env</code>{' '}ফাইলে{' '}<code>ENCRYPTION_KEY</code>{' '}= এই লেখা বসিয়ে সাইট রিস্টার্ট। তাহলে সেভ করা সব পাসওয়ার্ড আবার পড়া যাবে।</p></div><p className="small muted">চাবি পরীক্ষার ছাপ:{' '}<code><Val v={security.keyFingerprint()} /></code>{' '}(লিখে রাখা চাবি ঠিক আছে কিনা Claude এটা দিয়ে মিলিয়ে দেখতে পারে)।</p></> : <p className="flash flash-error">সার্ভারে এখনো ENCRYPTION_KEY বসানো নেই — নিরাপত্তা পেজের "এক ধাপ বাকি" অংশ দেখুন।</p>)}<p><a className="btn btn-ghost" href="/admin/security">← নিরাপত্তায় ফিরুন</a></p></section></>;
+  return ctx.page('গোপন চাবি', body, 'security');
+}
+
+async function page(ctx: AdminCtx) {
+  const s = ctx.settings;
+  const https = String(ctx.req.headers['x-shop-proto'] || '').includes('https');
+  const hasKey = security.hasKey();
+  const fpStored = s.enc_key_fp || '';
+  const keyChanged = hasKey && fpStored && fpStored !== security.keyFingerprint();
+  const locked = Number(s.__secrets_locked || 0);
+  // the warning below stays only while a staff member's authenticator code is still locked with the old key
+  // (db.loadSettings takes the new key's fingerprint by itself as soon as nothing old is left)
+  const staffLocked = keyChanged && !locked ? await db.staffCodesLocked().catch(() => [] as string[]) : [];
+  const lockedNames = String(s.__secrets_locked_keys || '').split(',').filter(Boolean).map((k) => [k, ...(SECRET_NAMES[k] || [k, ''])]);
+  const lockOn = lock.isOn(s);
+  const recLeft = await $recovery.available();
+  const [blocked, staff] = await Promise.all([
+    db.q<Pick<ActivityLogRow, 'detail' | 'created_at'>>(`SELECT detail, created_at FROM activity_log WHERE action='blocked' ORDER BY id DESC LIMIT 15`).catch(() => []),
+    db.q<Pick<StaffRow, 'name' | 'username' | 'role' | 'active' | 'last_login'>>(`SELECT name, username, role, active, last_login FROM staff ORDER BY role='owner' DESC, id`).catch(() => []),
+  ]);
+  const suggested = crypto.randomBytes(32).toString('base64url');
+  const ikOn = $services_imagekit.configured();
+  const dbLeft = await db.one<{ n: number }>(`SELECT count(*)::int AS n FROM media WHERE ik_url IS NULL AND data IS NOT NULL AND (owner_type IS NULL OR owner_type NOT IN ('staff','trash:staff'))`).catch(() => ({ n: 0 }));
+
+  const body = <><h1>🛡️ নিরাপত্তা</h1>{ui.flash(ctx.flash)}{' '}{(locked && hasKey ? <div className="flash flash-error">⚠️{' '}<Val v={ui.bn(locked)} />টি পুরোনো সেভ করা পাসওয়ার্ড/কোড আগের একটা চাবি দিয়ে তালা দেওয়া ছিল, তাই এখন পড়া যাচ্ছে না। বাকি সব ঠিক আছে।<ul style={styleOf("margin:8px 0 0")}>{jsxList(lockedNames.map(([k, name, where]) => <li style={styleOf("margin:6px 0")}><b><Val v={name} /></b>{(where ? <>{' '}— নতুন করে দিতে:{' '}<a href={attrValue(where)}>এখানে যান</a></> : null)}<form method="post" action="/admin/security/forget-locked" style={styleOf("display:inline;margin-left:8px")} data-confirm={`${attrValue(name)} মুছে দেবেন? দরকার হলে পরে আবার নতুন করে বসাতে পারবেন।`}><input type="hidden" name="key" defaultValue={attrValue(k)} /><button className="btn btn-sm btn-ghost">🗑️ এটা মুছে দিন</button></form></li>))}</ul><p className="small" style={styleOf("margin:8px 0 0")}>এটা ব্যবহার না করলে শুধু "মুছে দিন" চাপুন, সতর্কবার্তা চলে যাবে। ব্যবহার করলে নতুন করে বসান।</p></div> : null)}{' '}{(keyChanged && !locked ? <p className="flash flash-error">⚠️ সার্ভারের{' '}<b>ENCRYPTION_KEY</b>{' '}বদলে গেছে।{(staffLocked.length ? <>{' '}এই স্টাফদের দুই ধাপের লগইনের কোড আগের চাবি দিয়ে তালা দেওয়া, তাই এখন পড়া যাচ্ছে না:{' '}<b><Val v={staffLocked.join(', ')} /></b>।{' '}<a href="/admin/staff">স্টাফ পেজ</a>{' '}থেকে তাদের দুই ধাপের লগইন বন্ধ করে দিন (তারা আবার নতুন করে চালু করবে) — তখন এই লেখা নিজে থেকেই চলে যাবে।</> : null)}</p> : null)}{' '}{(locked && !hasKey ? <p className="flash flash-error">⚠️ সার্ভার থেকে{' '}<b>ENCRYPTION_KEY</b>{' '}মুছে গেছে।{' '}<Val v={ui.bn(locked)} />টি সেভ করা পাসওয়ার্ড/API কী এখন পড়া যাচ্ছে না — আগের কী-টা আবার বসিয়ে Redeploy দিন।</p> : null)}<section className="set-sec"><div className="set-head"><h2 className="set-title">সাইট যেভাবে সুরক্ষিত আছে</h2></div><div className="panel set-card"><ul className="sec-list">{row(https, 'HTTPS (তালা চিহ্ন) — সব তথ্য এনক্রিপ্ট হয়ে যায়', https ? 'ক্রেতার ব্রাউজার থেকে সাইট পর্যন্ত সব তথ্য এনক্রিপ্টেড। মাঝপথে কেউ পড়তে পারবে না। ব্রাউজারকে সবসময় HTTPS ব্যবহার করতে বলা আছে (HSTS)।' : 'এখন HTTPS ছাড়া খোলা হয়েছে। Cloudflare আর সার্ভার নিজে থেকেই HTTPS এ চালায়।')}{' '}{(() => { const d = $pg.databaseInfo(); return row(true, `ডাটাবেসের সংযোগ এনক্রিপ্টেড — এখন চলছে: ${d.provider || 'অজানা'}`, `সাইট আর ডাটাবেসের মধ্যে সব তথ্য TLS দিয়ে এনক্রিপ্ট হয়ে যায়। এখন ব্যবহার হচ্ছে ${d.provider || '?'} (${d.variable || '?'})।`); })()}{' '}{(() => {
+      const t = $pg.databaseTls();
+      if (!t.verified) return '';
+      return row(!t.problem, 'ডাটাবেসের সার্টিফিকেট যাচাই (মাঝপথে নকল সার্ভার বসানো বন্ধ)', !t.problem
+        ? 'চালু: ডাটাবেসের আসল সার্টিফিকেট মিলিয়ে তবেই সংযোগ হয় (সার্ভারের DATABASE_CA_CERT দিয়ে)।'
+        : <>⚠️ এবার সার্টিফিকেট মেলেনি (<Val v={t.problem} />), তাই দোকান চালু রাখতে আগের মতো শুধু এনক্রিপ্ট করে সংযোগ হয়েছে। সাধারণত ডাটাবেসের সার্টিফিকেট বদলালে এমন হয় — Claude-কে জানান।{' '}<a href="/admin/health">বিস্তারিত →</a></>);
+    })()}{' '}{row(ikOn, 'ছবি রাখা হয় ImageKit-এ (ডাটাবেস হালকা থাকে)', ikOn ? <>চালু।{' '}{(dbLeft!.n ? <><Val v={ui.bn(dbLeft!.n)} />টি পুরনো ছবি এখনো ডাটাবেসে, প্রতি ঘণ্টায় একটু একটু করে ImageKit-এ সরে যাচ্ছে।</> : "সব ছবি ImageKit-এ।")}</> : 'বন্ধ: সার্ভারে IMAGEKIT_PRIVATE_KEY ও IMAGEKIT_URL_ENDPOINT বসানো হয়নি, তাই ছবি ডাটাবেসেই থাকছে।')}{' '}{row(hasKey, 'পেমেন্ট ও কুরিয়ারের পাসওয়ার্ড/API কী এনক্রিপ্ট করে রাখা', hasKey ? 'বিকাশ, SSLCommerz, Pathao, Steadfast ইত্যাদির গোপন তথ্য AES-256 দিয়ে তালাবদ্ধ। কেউ ডাটাবেসের কপি পেলেও এগুলো পড়তে পারবে না।' : 'এখনো চালু হয়নি — নিচের "এক ধাপ বাকি" অংশ দেখুন।')}{' '}{row($services_notify.emailConfig(s).ready, 'নিরাপত্তা সতর্কতা ও ইমেইলে পাসওয়ার্ড রিসেট', $services_notify.emailConfig(s).ready ? <>কেউ পাসওয়ার্ড রিসেট করলে, বারবার ভুল পাসওয়ার্ড দিলে বা মালিক হিসেবে লগইন করলে আপনাকে ইমেইল/WhatsApp এ জানানো হয়।{' '}<a href="/admin/notify">বদলান →</a></> : <>এখনো বন্ধ। Gmail App Password বসালে চালু হবে, তখন পাসওয়ার্ড ভুলে গেলে ইমেইলেই রিসেট লিংক পাবেন।{' '}<a href="/admin/notify">চালু করুন →</a></>)}{' '}{row(recLeft > 0 || String(process.env.ADMIN_RESET_CODE || '').trim().length >= 12, 'জরুরি রিকভারি কোড (ফোন হারালে / ক্যামেরা নষ্ট হলে)', recLeft > 0 ? <>কাগজে লেখা{' '}<Val v={ui.bn(recLeft)} />টি কোড বাকি আছে। ফোন হারালেও "পাসওয়ার্ড ভুলে গেছেন?" থেকে এগুলো দিয়ে ঢুকতে পারবেন।{' '}<a href="/admin/security/recovery">দেখুন →</a></> : <>এখনো বানানো হয়নি! ফোন হারালে বা ক্যামেরা নষ্ট হলে আটকে যেতে পারেন।{' '}<a href="/admin/security/recovery">এখনই বানান →</a></>)}{' '}{row(lockOn, 'মালিকের লগইনে আঙুলের ছাপ (পাসকি)', lockOn ? <>চালু:{' '}<Val v={lock.MODE_NAMES[lock.mode(s)]} />। পাসওয়ার্ড চুরি হলেও আপনার ফোন/আঙুলের ছাপ ছাড়া কেউ মালিক হিসেবে ঢুকতে পারবে না।{' '}<a href="/admin/security/login">বদলান →</a></> : <>এখনো বন্ধ। চালু করলে পাসওয়ার্ডের পরেও আঙুলের ছাপ লাগবে।{' '}<a href="/admin/security/login">চালু করুন →</a></>)}{' '}{row(null, 'GitHub-এ কোড প্রাইভেট রাখা', 'দোকানের পুরো কোড GitHub-এ আছে। রিপোজিটরি Public থাকলে যে কেউ কোড পড়ে দুর্বল জায়গা খুঁজতে পারে, আর রাতের ব্যাকআপ ফাইলও (তালাবদ্ধ হলেও) নামাতে পারে। GitHub → রিপো → Settings → একদম নিচে Danger Zone → Change visibility → Private।')}{' '}{row(true, 'অ্যাডমিন পাসওয়ার্ড নিরাপদে রাখা', 'পাসওয়ার্ড কোথাও সরাসরি লেখা থাকে না, scrypt দিয়ে এমনভাবে বদলে রাখা হয় যে উল্টো করে বের করা যায় না।')}{' '}{row(true, 'পাসওয়ার্ড অনুমান করে ঢোকা বন্ধ', 'একই জায়গা থেকে ৮ বার ভুল পাসওয়ার্ড দিলে ১৫ মিনিট, আর একই ইউজারনেমে ১৫ বার ভুল হলে ১ ঘণ্টা লগইন বন্ধ থাকে।')}{' '}{row(true, 'অন্য ওয়েবসাইট থেকে অ্যাডমিনের ফর্ম পাঠানো বন্ধ', 'অ্যাডমিনের যেকোনো সেভ/মুছে ফেলা শুধু এই সাইট থেকেই করা যায়। লগইন কুকি জাভাস্ক্রিপ্ট দিয়ে পড়া যায় না।')}{' '}{row(true, 'ভাইরাস বা ভুয়া ফাইল আপলোড বন্ধ', 'আপলোডের সময় ফাইলের ভেতরের আসল গঠন পরীক্ষা হয় — শুধু সত্যিকারের JPG, PNG, WebP, GIF ছবি নেওয়া হয়। নাম বদলানো ভাইরাস বা স্ক্রিপ্ট ঢুকতে পারবে না।')}{' '}{row(true, 'ডাটাবেসে বাইরে থেকে কমান্ড ঢোকানো (SQL Injection) বন্ধ', 'ক্রেতা বা কেউ যা-ই লিখুক, সেটা শুধু লেখা হিসেবে সেভ হয় — ডাটাবেসের কমান্ড হিসেবে কখনো চলে না।')}{' '}{row(true, 'সাইটে ক্ষতিকর স্ক্রিপ্ট ঢোকানো (XSS) বন্ধ', 'নাম, ঠিকানা, রিভিউ, সার্চ — সব লেখা দেখানোর আগে নিরাপদ করা হয়। মেনু/ব্যানারের লিংকে "javascript:" জাতীয় কৌশল কাজ করে না। অ্যাডমিন প্যানেলে বাইরের কোনো স্ক্রিপ্ট চলতে পারে না।')}{' '}{row(true, 'কোড বসানোর ঘর শুধু মালিকের', 'পিক্সেলের বাড়তি কোড, চ্যাট স্ক্রিপ্ট, স্কোর উইজেট — এসব শুধু মালিক বদলাতে পারবেন, কোনো স্টাফ না।')}{' '}{row(true, 'ভুয়া অর্ডার আর স্প্যাম আটকানো', 'একই সংযোগ থেকে ঘণ্টায় ১০টার বেশি অর্ডার, ১০ মিনিটে ৩০ বারের বেশি কুপন চেষ্টা বা ৬০টার বেশি অর্ডার পেজ খোলা যায় না।')}{' '}{row(true, 'ক্রেতার তথ্য গোপন', 'অর্ডার নম্বর জানলেও অন্য কেউ ক্রেতার ঠিকানা বা পুরো মোবাইল নম্বর দেখতে পারবে না — যে ব্রাউজার থেকে অর্ডার হয়েছে, অথবা মোবাইল নম্বর যাচাই করলে তবেই দেখা যায়।')}{' '}{row(true, 'পেমেন্ট জাল করা অসম্ভব', 'বিকাশ/কার্ডের পেমেন্ট সবসময় সরাসরি বিকাশ বা SSLCommerz-এর সার্ভার থেকে যাচাই করা হয়, টাকার পরিমাণও মেলানো হয়।')}{' '}{row(true, 'কুরিয়ারের আপডেট যাচাই', 'Pathao/Steadfast থেকে আসা আপডেট গোপন টোকেন মিলিয়ে তবেই নেওয়া হয়।')}{' '}{row(null, 'সার্ভার ডাউন করার আক্রমণ (DDoS)', 'সাইটের সামনে Cloudflare বসানো, যার ফ্রি DDoS সুরক্ষা সবসময় চালু থাকে; সার্ভার শুধু Cloudflare থেকে আসা ভিজিটর নেয়। খুব বড় আক্রমণ হলে Cloudflare-এ এক ক্লিকে "Under Attack Mode" চালু করা যায় (নিচে দেখুন)।')}</ul></div></section><section className="set-sec"><div className="set-head"><h2 className="set-title">🖥️ Inside the server (VPS)</h2></div><div className="panel set-card"><ul className="sec-list">{jsxList(serverChecks().map((c) => row(c.ok, c.title, c.detail)))}</ul></div></section>{adminCountryPanel(ctx)}{' '}{(hasKey ? <section className="set-sec" id="key-copy"><div className="set-head"><h2 className="set-title">🔑 গোপন চাবির কপি নিজের কাছে রাখুন</h2></div><div className="panel set-card"><div className="note-line"><p className="small">দোকানের সব সেভ করা পাসওয়ার্ড (বিকাশ, কুরিয়ার, Gmail…) একটা চাবি দিয়ে তালা দেওয়া, চাবিটা শুধু আপনার সার্ভারে আছে। সার্ভার থেকে কোনোদিন মুছে গেলে সেগুলো আর পড়া যাবে না — তাই একবার দেখে কাগজে লিখে রাখুন। দেখতে{' '}<b><Val v={delcode.masked(ctx.settings)} /></b>-এ আসা কোড লাগবে, আর প্রতিবার দেখা হলে আপনাকে ইমেইলে জানানো হবে।</p></div><form method="post" action="/admin/security/key" className="form" data-delcode="show_key" data-delcode-to={attrValue(delcode.masked(ctx.settings))} data-delcode-title="🔑 চাবি দেখার কোড" data-delcode-intro="গোপন চাবি দেখার আগে একটা কোড লাগবে। কোড যাবে এই ইমেইলে:" data-delcode-go="🔑 চাবি দেখান" data-delcode-what="গোপন চাবির কপি দেখা"><button className="btn">🔑 চাবি দেখুন</button></form><p className="small muted">ব্যাকআপ খোলার পাসওয়ার্ড আলাদা — সেটা{' '}<a href="/admin/backup">ব্যাকআপ পেজে</a>{' '}আছে, সেটাও লিখে রাখুন। আর{' '}<a href="/admin/security/recovery">রিকভারি কোড</a>{' '}প্রিন্ট করে রাখুন।</p></div></section> : null)}{' '}{(hasKey ? null : <section className="panel sec-step"><h2>⚠️ এক ধাপ বাকি: গোপন তথ্য এনক্রিপশন চালু করুন (৫ মিনিট)</h2><p>এটা সার্ভারে একবার করতে হবে (Claude করে দিতে পারে), কারণ চাবিটা ডাটাবেসের বাইরে রাখতে হয় — তাহলেই ডাটাবেস চুরি হলেও পাসওয়ার্ড পড়া যাবে না।</p><ol><li>নিচের চাবিটা কপি করুন, আর কোথাও নিরাপদে লিখে রাখুন (যেমন খাতায়):<br /><code className="sec-key"><Val v={suggested} /></code></li><li>সার্ভারের{' '}<b>/etc/shobmilbe.env</b>{' '}ফাইল খুলুন।</li><li><b>Key</b>{' '}ঘরে লিখুন:{' '}<code>ENCRYPTION_KEY</code>{' '}—{' '}<b>Value</b>{' '}ঘরে কপি করা চাবিটা পেস্ট করুন →{' '}<b>সেভ</b>।</li><li><b>Deployments</b>{' '}এ গিয়ে সবচেয়ে উপরেরটার পাশে{' '}<b>⋯</b>{' '}→{' '}<b>সাইট রিস্টার্ট</b>।</li><li>২ মিনিট পর এই পেজটা আবার খুলুন — উপরে সবুজ ✅ দেখাবে, আর আগের সব পাসওয়ার্ড নিজে থেকেই এনক্রিপ্ট হয়ে যাবে।</li></ol><p className="small muted">⚠️ চাবিটা একবার বসানোর পর আর বদলাবেন না বা মুছবেন না। বদলালে সেভ করা পেমেন্ট/কুরিয়ারের পাসওয়ার্ডগুলো আবার দিতে হবে। (প্রতিবার পেজ খুললে নতুন একটা চাবি দেখায় — যেকোনো একটা ব্যবহার করলেই হবে।)</p></section>)}<section className="set-sec"><div className="set-head"><h2 className="set-title">আপনার করণীয় (ভালো অভ্যাস)</h2></div><div className="panel set-card"><ul className="sec-list">{row(null, 'শক্ত পাসওয়ার্ড দিন', 'কমপক্ষে ১২ অক্ষর, অক্ষর-সংখ্যা মিশিয়ে। মোবাইল নম্বর বা নাম দিয়ে পাসওয়ার্ড দেবেন না। প্রতিটা স্টাফের আলাদা অ্যাকাউন্ট দিন, কারো সাথে পাসওয়ার্ড শেয়ার করবেন না।')}{' '}{row(null, 'স্টাফকে শুধু দরকারি অনুমতি দিন', 'কেউ চাকরি ছেড়ে দিলে সাথে সাথে "স্টাফ" মেনু থেকে তার অ্যাকাউন্ট বন্ধ করুন।')}{' '}{row(null, 'OVHcloud, Cloudflare আর GitHub অ্যাকাউন্টে টু-ফ্যাক্টর (2FA) চালু করুন', 'সাইটের আসল চাবি এই অ্যাকাউন্টগুলোতে। প্রতিটার Settings → Security থেকে 2FA চালু রাখলে পাসওয়ার্ড চুরি হলেও কেউ ঢুকতে পারবে না।')}{' '}{row(null, 'বড় আক্রমণ হলে: Cloudflare Under Attack Mode', 'Cloudflare → shobmilbe.com → Overview → "Under Attack Mode" চালু করলে সন্দেহজনক ভিজিটরদের আগে যাচাই করা হয়। সাধারণ সময়ে বন্ধ রাখুন।')}{' '}{row(null, 'ডাটাবেসের ব্যাকআপ', <>দোকান প্রতিরাতে নিজে থেকে পুরো ডাটাবেসের তালাবদ্ধ ব্যাকআপ নেয় (শুধু আজকের আর গতকালের — শেষ ২টা — থাকে)। ২ দিনের বেশি ব্যাকআপ না হলে ইমেইলে জানানো হয়।{' '}<a href="/admin/backup">ব্যাকআপ পেজ →</a></>)}</ul></div></section><div className="two-col"><section className="set-sec"><div className="set-head"><h2 className="set-title">সাম্প্রতিক আটকানো চেষ্টা</h2></div><div className="panel set-card">{(blocked.length ? <ul className="sec-log">{jsxList(blocked.map((b) => <li><span className="small muted">{fmtDate(b.created_at)}</span><br /><Val v={b.detail} /></li>))}</ul> : <p className="muted">কোনো সন্দেহজনক চেষ্টা ধরা পড়েনি। 👍</p>)}</div></section><section className="set-sec"><div className="set-head"><h2 className="set-title">যারা অ্যাডমিনে ঢুকতে পারে</h2></div><div className="panel set-card"><ul className="sec-log">{jsxList(staff.map((u) => <li><b><Val v={u.name} /></b>{' '}(<Val v={u.username} />){' '}{(u.role === 'owner' ? ui.pill('মালিক', 'pill-delivered') : (u.active ? ui.pill('স্টাফ', 'pill-confirmed') : ui.pill('বন্ধ', 'pill-cancelled')))}<br /><span className="small muted">শেষ লগইন:{' '}{(u.last_login ? fmtDate(u.last_login) : "কখনো না")}</span></li>))}</ul><p className="small"><a href="/admin/staff">স্টাফ পরিচালনা →</a></p></div></section></div></>;
+  return ctx.page('নিরাপত্তা', body, 'security');
+}
+
+export const routes = [{ method: 'GET', path: '/admin/security', perm: 'owner', handler: page }, { method: 'POST', path: '/admin/security/forget-locked', perm: 'owner', handler: forgetLocked },
+  { method: 'POST', path: ADMIN_COUNTRY_PATH, perm: 'owner', handler: saveAdminCountry },
+  { method: 'POST', path: '/admin/security/key', perm: 'owner', handler: showKey }];

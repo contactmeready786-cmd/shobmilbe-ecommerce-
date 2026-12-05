@@ -1,0 +1,67 @@
+# Builds the two Android apps (customer + admin) from the android/ folder.
+# Output is UNSIGNED on purpose: this repo is public, so the private signing key never comes here.
+# The unsigned files + build log go to the "android-builds" branch; they are signed with the owner's key afterwards.
+name: android
+on:
+  push:
+    # main: build and publish; the migration branch: only check that the apps still build
+    branches: [main, nextjs-migration]
+    paths: ['android/**', '.github/workflows/android.yml', 'public/.well-known/assetlinks.json']
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency: android-build
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          set +e
+          gradle -p android --no-daemon --stacktrace assembleRelease bundleRelease > "$RUNNER_TEMP/out/build.log" 2>&1
+          echo $? > "$RUNNER_TEMP/out/status"
+          tail -60 "$RUNNER_TEMP/out/build.log"
+          exit 0
+      - name: Build must succeed (checks on other branches)
+        if: github.ref != 'refs/heads/main'
+        run: test "$(cat "$RUNNER_TEMP/out/status")" = 0
+      # 📱 sign with the owner's key (repository secrets) and publish: customer app = the latest GitHub release that the
+      # shop's download button opens (older versions removed); admin app = a private draft release. See android/publish.sh.
+      - name: Sign and publish the apps
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash android/publish.sh
+      - name: Collect files
+        if: github.ref == 'refs/heads/main'
+        run: |
+          O="$RUNNER_TEMP/out"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "$BT" > "$O/build-tools.txt"
+          for f in $(find android/app/build/outputs/apk -name '*-release-unsigned.apk'); do
+            n=$(basename "$f" -release-unsigned.apk)
+            "$BT/zipalign" -f 4 "$f" "$O/$n-aligned-unsigned.apk"
+          done
+          find android/app/build/outputs/bundle -name '*.aab' -exec cp {} "$O/" \;
+          cp "$BT/lib/apksigner.jar" "$O/" || true
+          echo "${GITHUB_SHA}" > "$O/source-commit.txt"
+          ls -la "$O"
+      - name: Publish to android-builds branch
+        if: github.ref == 'refs/heads/main'
+        run: |
+          cd "$RUNNER_TEMP/out"
+          git init -q -b android-builds
+          git -c user.name=ci -c user.email=ci@noreply add -A
+          git -c user.name=ci -c user.email=ci@noreply commit -q -m "Android build of ${GITHUB_SHA::7} (status $(cat status))"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:android-builds
