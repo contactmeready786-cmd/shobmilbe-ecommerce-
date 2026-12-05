@@ -330,7 +330,36 @@ async function record(slot?: unknown, channel?: unknown, productId?: Id, ok?: un
 //   ❓ question — a real conversation starter ("what are you building?")
 // Pattern: tip, quiz, (answer), tip, question … Facebook demotes "like/share if…" bait, so none of that is used.
 //   🛠️ kit      — a project guide (Admin → প্রজেক্ট কিট): what you can build, the parts and the link to the steps
-const ROTATION = ['tip', 'quiz', 'tip', 'question', 'kit'];
+//   🤝 service  — a help offer from the shop (owner, 2026-12-05): "send a photo of your old remote, we'll find the
+//                 match". The owner edits these posts (Admin → Auto marketing → "Help posts"); each block may start
+//                 with a "ছবি: word, word" line that picks a product photo for it.
+const ROTATION = ['tip', 'quiz', 'tip', 'service', 'question', 'kit'];
+const DEFAULT_SERVICE = [
+  `ছবি: TV Remote, AC Remote
+📺 টিভি বা এসির রিমোট নষ্ট হয়ে গেছে, নাকি হারিয়ে গেছে?
+
+কোন রিমোট লাগবে বুঝতে পারছেন না? পুরনো রিমোটের সামনের দিকের একটা পরিষ্কার ছবি ইনবক্সে বা WhatsApp-এ পাঠান — আমরা মিলিয়ে বলে দেব কোনটা আপনার টিভি/এসিতে চলবে, দামসহ।
+
+✅ Singer, Walton, Samsung, Sony, LG সহ নানা ব্র্যান্ডের রিমোট
+✅ পণ্য হাতে পেয়ে টাকা (ক্যাশ অন ডেলিভারি)
+✅ সারা বাংলাদেশে হোম ডেলিভারি
+
+পরিচিত কারও রিমোট নিয়ে ঝামেলা থাকলে তাকেও জানিয়ে দিতে পারেন। 🙏`,
+  `🔎 কোনো ইলেকট্রনিক্স পার্টস খুঁজে পাচ্ছেন না?
+
+পার্টসের মডেল নম্বর লিখে বা একটা ছবি তুলে ইনবক্সে পাঠান। আমাদের কাছে থাকলে দাম জানিয়ে দেব, না থাকলে চেষ্টা করব এনে দিতে।
+
+✅ এক পিস থেকেই কেনা যায়
+✅ পণ্য হাতে পেয়ে টাকা
+✅ সারা বাংলাদেশে হোম ডেলিভারি`,
+].join('\n\n---\n\n');
+function servicePosts(settings: Settings): { words: string[]; text: string }[] {
+  const raw = settings.autopost_service === undefined || settings.autopost_service === null ? DEFAULT_SERVICE : String(settings.autopost_service);
+  return raw.replace(/\r/g, '').split(/\n\s*---\s*\n/).map((b) => b.trim()).filter(Boolean).slice(0, 20).map((b) => {
+    const m = /^ছবি\s*:\s*(.+)\n/.exec(b);
+    return { words: m ? m[1].split(',').map((w) => w.trim()).filter(Boolean) : [], text: (m ? b.slice(m[0].length) : b).trim() };
+  }).filter((x) => x.text);
+}
 
 async function lastEngagement() {
   return db.one<Pick<SocialPostsRow, 'kind' | 'ref' | 'product_id' | 'post_id'>>(`SELECT kind, ref, product_id, post_id FROM social_posts WHERE channel='facebook' AND ok AND kind <> 'product' ORDER BY created_at DESC LIMIT 1`).catch(() => null);
@@ -338,7 +367,7 @@ async function lastEngagement() {
 async function nextKind() {
   const last = await lastEngagement();
   if (last && last.kind === 'quiz') return 'answer';
-  const n = (await db.one<{ n: number }>(`SELECT count(*)::int AS n FROM social_posts WHERE channel='facebook' AND ok AND kind IN ('tip','quiz','question','kit')`).catch(() => ({ n: 0 })))!.n;
+  const n = (await db.one<{ n: number }>(`SELECT count(*)::int AS n FROM social_posts WHERE channel='facebook' AND ok AND kind IN ('tip','quiz','question','kit','service')`).catch(() => ({ n: 0 })))!.n;
   return ROTATION[n % ROTATION.length];
 }
 // the item of a list that was used longest ago (never-used first)
@@ -396,12 +425,22 @@ async function buildEngagement(settings: Settings, kind: string) {
       'আপনি কী বানাতে চান? কমেন্টে লিখুন — পরের প্রজেক্ট সেটাই হতে পারে। 👇', '', tagLine].filter((l) => l !== null).join('\n').replace(/\n{3,}/g, '\n\n');
     return { kind, ref: String(kit.id), product: photo && photo.image_id ? { id: photo.id || null, image_id: photo.image_id, name: photo.name || kit.title } : null, text, kit };
   }
+  if (kind === 'service') {
+    const list = servicePosts(settings);
+    if (!list.length) return buildEngagement(settings, 'tip');
+    const i = await freshIndex('service', list.length);
+    const post = list[i];
+    const p = post.words.length ? await productFor(post.words) : null;
+    const phone = settings.whatsapp || settings.phone || '';
+    const text = [post.text, '', phone ? `📞 WhatsApp/ফোন: ${phone}` : null, '', tagLine].filter((l) => l !== null).join('\n').replace(/\n{3,}/g, '\n\n');
+    return { kind, ref: String(i), product: p, text };
+  }
   if (kind === 'question') {
     const i = await freshIndex('question', C.QUESTIONS.length);
     return { kind, ref: String(i), product: null, text: `${C.QUESTIONS[i]}\n\n${tagLine}` };
   }
   if (kind === 'quiz') {
-    const p = await pickProduct(dhakaNow().weekday);
+    const p = await pickProduct(dhakaNow().weekday, { settings });
     if (!p) return null;
     // two wrong answers: parts from the shop with a different name
     const others = await db.q<Pick<ProductsRow, 'name'>>(`SELECT p.name FROM products p WHERE ${ELIGIBLE} AND p.id <> $1 AND coalesce(p.category_id,0) <> coalesce($2,0) ORDER BY random() LIMIT 6`, [p.id, p.category_id]).catch(() => []);
@@ -537,4 +576,4 @@ async function recent(limit = 30) {
     WHERE sp.channel <> 'claim' ORDER BY sp.created_at DESC LIMIT $1`, [limit]).catch(() => []);
 }
 
-export { tick, postOne, connect, caption, hook, hooksOf, DEFAULT_HOOKS, pickProduct, recent, hoursOf, dhakaNow, imageUrl, postEngagement, buildEngagement, nextKind, engagementSlot, graph, siteBase, ELIGIBLE };
+export { tick, postOne, connect, caption, hook, hooksOf, DEFAULT_HOOKS, servicePosts, DEFAULT_SERVICE, pickProduct, recent, hoursOf, dhakaNow, imageUrl, postEngagement, buildEngagement, nextKind, engagementSlot, graph, siteBase, ELIGIBLE };

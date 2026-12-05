@@ -25,3 +25,15 @@ test('autopost hook: the owner\'s own list wins; an empty list means no line', (
   assert.ok(hooksOf(S()).length >= 5);
   assert.ok(DEFAULT_HOOKS.split('\n').every((l) => l.includes('=')));
 });
+
+test('help posts: split by ---, a "ছবি:" line picks the photo words', async () => {
+  const { servicePosts } = await import('../lib/services/autopost');
+  const def = servicePosts(S());
+  assert.ok(def.length >= 2);
+  assert.deepEqual(def[0].words, ['TV Remote', 'AC Remote']);
+  assert.ok(!def[0].text.startsWith('ছবি'));
+  const own = servicePosts(S({ autopost_service: 'প্রথম পোস্ট\n---\nছবি: Arduino\nদ্বিতীয় পোস্ট' }));
+  assert.deepEqual(own.map((x) => x.text), ['প্রথম পোস্ট', 'দ্বিতীয় পোস্ট']);
+  assert.deepEqual(own[1].words, ['Arduino']);
+  assert.equal(servicePosts(S({ autopost_service: '' })).length, 0);
+});
