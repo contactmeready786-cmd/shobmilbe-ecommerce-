@@ -10,7 +10,7 @@ whenReady(() => {
 
 function start(box: HTMLElement, btn: HTMLButtonElement, note: HTMLElement): void {
   const key = box.getAttribute('data-key') || '';
-  const say = (t: string, bad = false) => { note.textContent = t; note.hidden = !t; note.style.color = bad ? '#C42E2E' : ''; };
+  const say = (t: string, bad = false) => { note.textContent = t; note.hidden = !t; note.classList.toggle('danger-text', bad); };
   const fromB64u = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(s.length / 4) * 4, '=')), (c) => c.charCodeAt(0));
   const ua = navigator.userAgent;
   const device = () => /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android ফোন'
